@@ -30,7 +30,7 @@ use vulkano::{
     format::{Format, NumericFormat},
     image::{
         sampler::{
-            ComponentMapping, ComponentSwizzle, Filter, Sampler, SamplerAddressMode,
+            Filter, Sampler, SamplerAddressMode,
             SamplerCreateInfo, SamplerMipmapMode,
         },
         view::{ImageView, ImageViewCreateInfo},
@@ -94,8 +94,6 @@ pub struct Renderer {
     #[allow(unused)]
     format: vulkano::format::Format,
     font_sampler: Arc<Sampler>,
-    // May be R8G8_UNORM or R8G8B8A8_SRGB
-    font_format: Format,
 
     allocators: Allocators,
     vertex_index_buffer_pool: SubbufferAllocator,
@@ -190,7 +188,6 @@ impl Renderer {
             ..Default::default()
         })
         .unwrap();
-        let font_format = Self::choose_font_format(gfx_queue.device());
         Renderer {
             gfx_queue,
             format: final_output_format,
@@ -204,7 +201,6 @@ impl Renderer {
             is_overlay,
             output_in_linear_colorspace,
             font_sampler,
-            font_format,
             allocators,
         }
     }
@@ -303,76 +299,9 @@ impl Renderer {
         self.texture_desc_sets.remove(&texture_id);
         self.texture_images.remove(&texture_id);
     }
-    /// Choose a font format, attempt to minimize memory footprint and CPU unpacking time
-    /// by choosing a swizzled linear format.
-    fn choose_font_format(device: &vulkano::device::Device) -> Format {
-        // Some portability subset devices are unable to swizzle views.
-        let supports_swizzle =
-            !device.physical_device().supported_extensions().khr_portability_subset
-                || device.physical_device().supported_features().image_view_format_swizzle;
-        // Check that this format is supported for all our uses:
-        let is_supported = |device: &vulkano::device::Device, format: Format| {
-            device
-                .physical_device()
-                .image_format_properties(vulkano::image::ImageFormatInfo {
-                    format,
-                    usage: ImageUsage::SAMPLED
-                        | ImageUsage::TRANSFER_DST
-                        | ImageUsage::TRANSFER_SRC,
-                    ..Default::default()
-                })
-                // Ok(Some(..)) is supported format for this usage.
-                .is_ok_and(|properties| properties.is_some())
-        };
-        if supports_swizzle && is_supported(device, Format::R8G8_UNORM) {
-            // We can save mem by swizzling in hardware!
-            Format::R8G8_UNORM
-        } else {
-            // Rest of implementation assumes R8G8B8A8_SRGB anyway!
-            Format::R8G8B8A8_SRGB
-        }
-    }
-    /// Based on self.font_format, extract into bytes.
-    fn pack_font_data_into(&self, data: &egui::FontImage, into: &mut [u8]) {
-        match self.font_format {
-            Format::R8G8_UNORM => {
-                // Egui expects RGB to be linear in shader, but alpha to be *nonlinear.*
-                // Thus, we use R channel for linear coverage, G for the same coverage converted to nonlinear.
-                // Then gets swizzled up to RRRG to match expected values.
-                let linear =
-                    data.pixels.iter().map(|f| (f.clamp(0.0, 1.0 - f32::EPSILON) * 256.0) as u8);
-                let bytes = linear
-                    .zip(data.srgba_pixels(None))
-                    .flat_map(|(linear, srgb)| [linear, srgb.a()]);
-
-                into.iter_mut().zip(bytes).for_each(|(into, from)| *into = from);
-            }
-            Format::R8G8B8A8_SRGB => {
-                // No special tricks, pack them directly.
-                let bytes = data.srgba_pixels(None).flat_map(|color| color.to_array());
-                into.iter_mut().zip(bytes).for_each(|(into, from)| *into = from);
-            }
-            // This is the exhaustive list of choosable font formats.
-            _ => unreachable!(),
-        }
-    }
     fn image_size_bytes(&self, delta: &egui::epaint::ImageDelta) -> usize {
-        match &delta.image {
-            egui::ImageData::Color(c) => {
-                // Always four bytes per pixel for sRGBA
-                c.width() * c.height() * 4
-            }
-            egui::ImageData::Font(f) => {
-                f.width()
-                    * f.height()
-                    * match self.font_format {
-                        Format::R8G8_UNORM => 2,
-                        Format::R8G8B8A8_SRGB => 4,
-                        // Exhaustive list of valid font formats
-                        _ => unreachable!(),
-                    }
-            }
-        }
+        // Always four bytes per pixel for sRGBA
+        delta.image.width() * delta.image.height() * 4
     }
     /// Write a single texture delta using the provided staging region and commandbuffer
     fn update_texture_within(
@@ -384,23 +313,15 @@ impl Renderer {
         cbb: &mut AutoCommandBufferBuilder<PrimaryAutoCommandBuffer>,
     ) {
         // Extract pixel data from egui, writing into our region of the stage buffer.
-        let format = match &delta.image {
-            egui::ImageData::Color(image) => {
-                assert_eq!(
-                    image.width() * image.height(),
-                    image.pixels.len(),
-                    "Mismatch between texture size and texel count"
-                );
-                let bytes = image.pixels.iter().flat_map(|color| color.to_array());
-                mapped_stage.iter_mut().zip(bytes).for_each(|(into, from)| *into = from);
-                Format::R8G8B8A8_SRGB
-            }
-            egui::ImageData::Font(image) => {
-                // Dynamically pack based on chosen format
-                self.pack_font_data_into(image, mapped_stage);
-                self.font_format
-            }
-        };
+        let egui::ImageData::Color(image) = &delta.image;
+        assert_eq!(
+            image.width() * image.height(),
+            image.pixels.len(),
+            "Mismatch between texture size and texel count"
+        );
+        let bytes = image.pixels.iter().flat_map(|color| color.to_array());
+        mapped_stage.iter_mut().zip(bytes).for_each(|(into, from)| *into = from);
+        let format = Format::R8G8B8A8_SRGB;
 
         // Copy texture data to existing image if delta pos exists (e.g. font changed)
         if let Some(pos) = delta.pos {
@@ -450,21 +371,8 @@ impl Renderer {
             // Defer upload of data
             cbb.copy_buffer_to_image(CopyBufferToImageInfo::buffer_image(stage, img.clone()))
                 .unwrap();
-            // Swizzle packed font images up to a full premul white.
-            let component_mapping = match format {
-                Format::R8G8_UNORM => ComponentMapping {
-                    r: ComponentSwizzle::Red,
-                    g: ComponentSwizzle::Red,
-                    b: ComponentSwizzle::Red,
-                    a: ComponentSwizzle::Green,
-                },
-                _ => ComponentMapping::identity(),
-            };
-            let view = ImageView::new(img.clone(), ImageViewCreateInfo {
-                component_mapping,
-                ..ImageViewCreateInfo::from_image(&img)
-            })
-            .unwrap();
+            let view =
+                ImageView::new(img.clone(), ImageViewCreateInfo::from_image(&img)).unwrap();
             // Create a descriptor for it
             let layout = self.pipeline.layout().set_layouts().first().unwrap();
             let desc_set =
@@ -475,7 +383,13 @@ impl Renderer {
         };
     }
     /// Write the entire texture delta for this frame.
-    fn update_textures(&mut self, sets: &[(egui::TextureId, egui::epaint::ImageDelta)]) {
+    fn update_textures(&mut self, textures_delta: &TexturesDelta) {
+        // One texture can have several deltas, applied in order.
+        let sets: Vec<(egui::TextureId, &egui::epaint::ImageDelta)> = textures_delta
+            .set
+            .iter()
+            .flat_map(|(&id, deltas)| deltas.iter().map(move |delta| (id, delta)))
+            .collect();
         // Allocate enough memory to upload every delta at once.
         let total_size_bytes =
             sets.iter().map(|(_, set)| self.image_size_bytes(set)).sum::<usize>() * 4;
@@ -515,7 +429,7 @@ impl Renderer {
             // Keep track of where to write the next image to into the staging buffer.
             let mut past_buffer_end = 0usize;
 
-            for (id, delta) in sets {
+            for (id, delta) in &sets {
                 let image_size_bytes = self.image_size_bytes(delta);
                 let range = past_buffer_end..(image_size_bytes + past_buffer_end);
 
@@ -635,7 +549,7 @@ impl Renderer {
     where
         F: GpuFuture + 'static,
     {
-        self.update_textures(&textures_delta.set);
+        self.update_textures(textures_delta);
 
         let (mut command_buffer_builder, framebuffer_dimensions) = self.start(final_image);
         let mut builder = self.create_secondary_command_buffer_builder();
@@ -675,7 +589,7 @@ impl Renderer {
         scale_factor: f32,
         framebuffer_dimensions: [u32; 2],
     ) -> Arc<SecondaryAutoCommandBuffer> {
-        self.update_textures(&textures_delta.set);
+        self.update_textures(textures_delta);
         let mut builder = self.create_secondary_command_buffer_builder();
         self.draw_egui(scale_factor, clipped_meshes, framebuffer_dimensions, &mut builder);
         let buffer = builder.build().unwrap();
@@ -946,7 +860,7 @@ impl Renderer {
         }
     }
 
-    pub fn render_resources(&self) -> RenderResources {
+    pub fn render_resources(&self) -> RenderResources<'_> {
         RenderResources {
             queue: self.queue(),
             subpass: self.subpass.clone(),

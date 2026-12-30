@@ -76,6 +76,18 @@ pub struct Gui {
 
     shapes: Vec<egui::epaint::ClippedShape>,
     textures_delta: egui::TexturesDelta,
+    /// Output of `immediate_ui` that is not drawn yet.
+    pending: Option<egui::FullOutput>,
+}
+
+impl Drop for Gui {
+    fn drop(&mut self) {
+        // Nothing left to upload them to.
+        if let Some(pending) = self.pending.take() {
+            pending.drop_without_applying_deltas();
+        }
+        self.textures_delta.clear();
+    }
 }
 
 impl Gui {
@@ -143,6 +155,7 @@ impl Gui {
             surface,
             shapes: vec![],
             textures_delta: Default::default(),
+            pending: None,
         }
     }
 
@@ -153,7 +166,7 @@ impl Gui {
 
     /// Returns a set of resources used to construct the render pipeline. These can be reused
     /// to create additional pipelines and buffers to be rendered in a `PaintCallback`.
-    pub fn render_resources(&self) -> RenderResources {
+    pub fn render_resources(&self) -> RenderResources<'_> {
         self.renderer.render_resources()
     }
 
@@ -168,12 +181,16 @@ impl Gui {
         self.egui_winit.on_window_event(surface_window(&self.surface), winit_event).consumed
     }
 
-    /// Begins Egui frame & determines what will be drawn later. This must be called before draw, and after `update` (winit event).
-    pub fn immediate_ui(&mut self, layout_function: impl FnOnce(&mut Self)) {
+    /// Runs an Egui frame & determines what will be drawn later. This must be called before draw,
+    /// and after `update` (winit event).
+    pub fn immediate_ui(&mut self, layout_function: impl FnMut(&mut egui::Ui)) {
         let raw_input = self.egui_winit.take_egui_input(surface_window(&self.surface));
-        self.egui_ctx.begin_pass(raw_input);
-        // Render Egui
-        layout_function(self);
+        let output = self.egui_ctx.run_ui(raw_input, layout_function);
+        match &mut self.pending {
+            // Not drawn since the last frame: keep its texture changes.
+            Some(pending) => pending.append(output),
+            None => self.pending = Some(output),
+        }
     }
 
     /// If you wish to better control when to begin frame, do so by calling this function
@@ -202,15 +219,17 @@ impl Gui {
             )
         }
 
-        let (clipped_meshes, textures_delta) = self.extract_draw_data_at_frame_end();
+        let (clipped_meshes, mut textures_delta) = self.extract_draw_data_at_frame_end();
 
-        self.renderer.draw_on_image(
+        let done = self.renderer.draw_on_image(
             &clipped_meshes,
             &textures_delta,
             self.pixels_per_point(),
             before_future,
             final_image,
-        )
+        );
+        textures_delta.clear();
+        done
     }
 
     /// Creates commands for rendering ui on subpass' image and returns the command buffer for execution on your side
@@ -227,14 +246,16 @@ impl Gui {
             )
         }
 
-        let (clipped_meshes, textures_delta) = self.extract_draw_data_at_frame_end();
+        let (clipped_meshes, mut textures_delta) = self.extract_draw_data_at_frame_end();
 
-        self.renderer.draw_on_subpass_image(
+        let done = self.renderer.draw_on_subpass_image(
             &clipped_meshes,
             &textures_delta,
             self.pixels_per_point(),
             image_dimensions,
-        )
+        );
+        textures_delta.clear();
+        done
     }
 
     fn extract_draw_data_at_frame_end(&mut self) -> (Vec<ClippedPrimitive>, TexturesDelta) {
@@ -252,7 +273,7 @@ impl Gui {
             shapes,
             pixels_per_point: _,
             viewport_output: _,
-        } = self.egui_ctx.end_pass();
+        } = self.pending.take().unwrap_or_else(|| self.egui_ctx.end_pass());
 
         self.egui_winit.handle_platform_output(surface_window(&self.surface), platform_output);
         self.shapes = shapes;
